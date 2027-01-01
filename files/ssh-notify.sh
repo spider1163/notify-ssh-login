@@ -50,16 +50,16 @@ detect_tty(){
 # 0 si cette session a déjà été signalée dans la fenêtre anti-doublon.
 is_duplicate(){
   (( DEDUP_WINDOW_SECS > 0 )) || return 1
-  local hash flag now last=0
+  local hash now last=0
   install -d -m 0700 "$CACHE_DIR" 2>/dev/null || return 1
-  hash="$(printf '%s' "$1" | sha256sum)"; flag="$CACHE_DIR/${hash%% *}"
+  hash="$(printf '%s' "$1" | sha256sum)"; FLAG="$CACHE_DIR/${hash%% *}"
   find "$CACHE_DIR" -type f -mmin +1440 -delete 2>/dev/null
-  exec 9>>"$flag" || return 1
+  exec 9>>"$FLAG" || return 1
   flock 9 2>/dev/null
   printf -v now '%(%s)T' -1
-  read -r last < "$flag"; [[ "$last" =~ ^[0-9]+$ ]] || last=0
+  read -r last < "$FLAG"; [[ "$last" =~ ^[0-9]+$ ]] || last=0
   (( now - last < DEDUP_WINDOW_SECS )) && return 0
-  echo "$now" > "$flag"; exec 9>&-
+  echo "$now" > "$FLAG"; exec 9>&-
   return 1
 }
 
@@ -124,7 +124,7 @@ worker(){
   if [[ "$class" == private && "$LOCAL_GEOIP" != true ]]; then
     ISP="Réseau local"; COUNTRY="Local"; CITY="LAN"
   elif [[ "$GEOIP_METHOD" != none ]]; then
-    geoip_lookup || log_debug "geoip: échec"
+    geoip_lookup || log_warn "geoip: échec pour $SSH_IP"
   fi
   [[ "$class" == cgnat && "$ISP" == Unknown ]] && ISP="CGNAT (souvent accès mobile/box)"
   if [[ "$class" == private && "$SHOW_IFACE_LOCAL" == true ]] && is_ip "$SSH_IP"; then
@@ -136,13 +136,17 @@ worker(){
   printf '%s,%s,%s,%s,%s,%s,%s\n' "$TS_ISO" "$(csv_field "$USER_NAME")" \
     "$(hostname -f 2>/dev/null || hostname)" "$(csv_field "$SSH_IP")" \
     "$(csv_field "$COUNTRY")" "$(csv_field "$CITY")" "$(csv_field "$ISP")" >> "$LOG_FILE" \
-    || log_debug "journal: échec d'écriture"
+    || log_warn "journal: échec d'écriture dans $LOG_FILE"
 
   [[ -n "$WEBHOOK" ]] || { log_debug "discord: WEBHOOK vide"; return; }
   within_quiet_hours "$QUIET_HOURS" && { log_debug "discord: heures muettes"; return; }
   [[ "$class" == private && "$LOCAL_POLICY" == mute ]] && { log_debug "discord: LAN muet"; return; }
   is_duplicate "$USER_NAME|$SSH_IP|$TTY_NAME" && { log_debug "discord: doublon"; return; }
-  if post_webhook "$(build_payload)"; then log_debug "discord: OK"; else log_debug "discord: échec"; fi
+  if post_webhook "$(build_payload)"; then log_debug "discord: OK"
+  else
+    # Une alerte non remise ne doit pas étouffer la suivante.
+    rm -f "${FLAG:-}"; log_warn "discord: échec de l'envoi ($USER_NAME, $SSH_IP)"
+  fi
 }
 
 worker </dev/null >/dev/null 2>&1 &

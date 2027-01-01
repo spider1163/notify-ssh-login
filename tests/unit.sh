@@ -28,12 +28,15 @@ eq "commentaire sans guillemets" "$DEBUG" true
 eq "apostrophes" "$EXCLUDE_USERS" "a b"
 eq "entier invalide -> défaut" "$TIMEOUT_SECS" 8
 eq "entier 08" "$RETRY_COUNT" 8
+printf "TIMEOUT_SECS=0\nDETECT_SECS=9999\n" > "$T/env2"
+eq "bornes" "$(load_config "$T/env2"; echo "$TIMEOUT_SECS $DETECT_SECS")" "8 10"
 eq "valeur nue" "$BOTNAME" "sans guillemets"
 eq "hostname compatible" "$(expand_hostname 'x@$(hostname -f)' h.tld)" x@h.tld
 
 for c in 10.0.0.1:private 172.16.0.1:private 172.32.0.1:public 192.168.1.1:private 127.0.0.1:private \
   100.64.0.1:cgnat 100.128.0.1:public 8.8.8.8:public; do eq "classe ${c%:*}" "$(ip_class "${c%:*}")" "${c##*:}"; done
 eq "classe ::1" "$(ip_class ::1)" private
+eq "classe ::ffff:10.0.0.1" "$(ip_class ::ffff:10.0.0.1)" private
 eq "classe fe80" "$(ip_class fe80::1)" private
 eq "classe fd00" "$(ip_class FD12::1)" private
 eq "classe 2001" "$(ip_class 2001:db8::1)" public

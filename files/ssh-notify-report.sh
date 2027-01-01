@@ -46,7 +46,7 @@ $(awk -F, 'NF {if (!n[$3]++) first[$3]=$1; last[$3]=$1}
     printf 'From: %s\nTo: %s\nSubject: %s\nMIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\n\n%s\n' \
       "$from" "$MAIL_TO" "$MAIL_SUBJECT" "$body" | sendmail -t -i || status=1
   elif command -v mail >/dev/null; then
-    mail -a "From: $from" -s "$MAIL_SUBJECT" "$MAIL_TO" <<<"$body" || status=1
+    mail -r "$from" -s "$MAIL_SUBJECT" "$MAIL_TO" <<<"$body" || status=1
   else
     echo "MAIL_TO est défini mais ni sendmail ni mail n'est installé" >&2; status=1
   fi

@@ -19,6 +19,9 @@ log_debug(){
   printf '%s | %s\n' "$(date +'%F %T')" "$(clean "$*")" >> "$DEBUG_LOG" 2>/dev/null || true
 }
 
+# Échecs à signaler même sans DEBUG : journal système.
+log_warn(){ log_debug "$*"; logger -t ssh-notify -p auth.warning -- "$*" 2>/dev/null || true; }
+
 # Retire caractères de contrôle et accents graves (injection de log / markdown).
 clean(){ local s="${1//[[:cntrl:]]/ }"; printf '%s' "${s//\`/}"; }
 
@@ -31,7 +34,7 @@ csv_field(){
 
 # Lit KEY=VALUE sans jamais exécuter le fichier (pas de `source`).
 load_config(){
-  local file="${1:-$CONFIG_FILE}" line key val k
+  local file="${1:-$CONFIG_FILE}" line key val min max
   set_defaults
   if [[ -r "$file" ]]; then
     while IFS= read -r line || [[ -n "$line" ]]; do
@@ -49,12 +52,16 @@ load_config(){
       esac
     done < "$file"
   fi
-  # Valeurs numériques : tout ce qui n'est pas un petit entier revient au défaut.
-  for k in DETECT_SECS:10 TIMEOUT_SECS:8 RETRY_COUNT:2 DEDUP_WINDOW_SECS:10; do
-    key="${k%%:*}"
-    if [[ "${!key}" =~ ^[0-9]{1,4}$ ]]; then printf -v "$key" '%d' "$((10#${!key}))"
-    else printf -v "$key" '%s' "${k#*:}"; fi
-  done
+  # Entiers « nom défaut min max » : hors bornes, retour au défaut (0 = illimité pour curl).
+  while read -r key val min max; do
+    if [[ "${!key}" =~ ^[0-9]{1,4}$ ]] && (( 10#${!key} >= min && 10#${!key} <= max )); then
+      printf -v "$key" '%d' "$((10#${!key}))"
+    else printf -v "$key" '%s' "$val"; fi
+  done <<< "DETECT_SECS 10 1 300
+TIMEOUT_SECS 8 1 60
+RETRY_COUNT 2 0 10
+DEDUP_WINDOW_SECS 10 0 3600"
+  mkdir -p "$(dirname "$LOG_FILE")" "$(dirname "$DEBUG_LOG")" 2>/dev/null || true
 }
 
 # Seule substitution admise, pour rester compatible avec les .env existants.
@@ -70,6 +77,7 @@ is_ip(){ is_ipv4 "$1" || [[ "$1" == *:*:* && "$1" =~ ^[0-9A-Fa-f:.]{2,45}$ ]]; }
 # private | cgnat | public
 ip_class(){
   local ip="${1,,}"
+  ip="${ip#::ffff:}"   # IPv4 encapsulée dans une IPv6
   case "$ip" in
     10.*|127.*|192.168.*|169.254.*) echo private; return;;
     ::1|fe[89ab]?:*|f[cd]??:*)      echo private; return;;
@@ -93,7 +101,7 @@ normalize_webhook(){ printf '%s' "${1/#"${1%%/api/webhooks/*}/api/webhooks/"/"${
 # post_webhook <json> — l'URL (secrète) et le contenu n'apparaissent jamais dans `ps`.
 post_webhook(){
   local url; url="$(normalize_webhook "$WEBHOOK")"
-  [[ "$url" =~ ^https://[^[:space:]\"\\]+$ ]] || { log_debug "discord: URL de webhook invalide"; return 1; }
+  [[ "$url" =~ ^https://[^[:space:]\"\\]+$ ]] || { log_warn "discord: URL de webhook invalide"; return 1; }
   curl -q --config <(printf 'url = "%s"\n' "$url") \
     --proto '=https' --tlsv1.2 --silent --fail --output /dev/null \
     --max-time "$TIMEOUT_SECS" --retry "$RETRY_COUNT" --retry-connrefused --retry-max-time 60 \

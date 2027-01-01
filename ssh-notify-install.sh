@@ -76,8 +76,17 @@ pkg(){
   else echo "⚠️  Gestionnaire de paquets non détecté." >&2; return 1; fi
 }
 # Mémorise ce qui a été ajouté, pour ne jamais purger un paquet déjà présent avant nous.
+pkg_present(){
+  if   has_cmd dpkg-query; then [[ "$(dpkg-query -W -f '${db:Status-Status}' "$1" 2>/dev/null)" == installed ]]
+  elif has_cmd rpm;    then rpm -q "$1" >/dev/null 2>&1
+  elif has_cmd pacman; then pacman -Q "$1" >/dev/null 2>&1
+  elif has_cmd apk;    then apk info -e "$1" >/dev/null 2>&1
+  else return 1; fi
+}
 install_pkg(){
-  pkg install "$1" || return 1
+  local before=false; if pkg_present "$1"; then before=true; fi
+  pkg install "$1" 9>&- || return 1
+  if $before; then return 0; fi
   grep -qxF "$1" "$STATE/packages" 2>/dev/null || echo "$1" >> "$STATE/packages"
 }
 
@@ -111,6 +120,14 @@ save_webhook(){
 
 has_webhook(){ grep -qE '^[[:space:]]*WEBHOOK[[:space:]]*=[[:space:]]*"?[^"[:space:]]' "$ENV_PATH"; }
 
+# Copie puis renommage : le hook actif n'est jamais à moitié écrit.
+put(){ install -m "$1" "$2" "$3.new" && mv -f "$3.new" "$3"; }
+
+# Une seule installation ou désinstallation à la fois.
+if has_cmd flock; then
+  exec 9>/run/ssh-notify-install.lock
+  flock -n 9 || die "Une autre installation ou désinstallation est en cours."
+fi
 install -d -m 0700 "$STATE"
 
 if $REMOVE; then
@@ -125,7 +142,10 @@ if $REMOVE; then
   $KEEP_LOG || rm -f /var/log/ssh-notify.log* /var/log/ssh-notify.debug.log*
   if $PURGE_PKGS && [[ -s "$STATE/packages" ]]; then
     mapfile -t added < "$STATE/packages"
-    pkg remove "${added[@]}" || echo "⚠️  Suppression des paquets incomplète : ${added[*]}" >&2
+    if ! pkg remove "${added[@]}" 9>&-; then
+      rm -f "$STATE"/pam*
+      die "Paquets non supprimés : ${added[*]}. Relancez avec --remove --purge-packages."
+    fi
   fi
   rm -rf "$STATE"
   echo "🧹 Désinstallation terminée."
@@ -138,6 +158,11 @@ done
 [[ -f "$PAM_FILE" ]] || die "$PAM_FILE introuvable : sshd avec PAM est requis."
 
 for c in curl jq; do has_cmd "$c" || install_pkg "$c" || die "Installation de $c impossible."; done
+ca=false
+for f in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/ca-bundle.pem /etc/ssl/cert.pem; do
+  if [[ -s "$f" ]]; then ca=true; fi
+done
+$ca || install_pkg ca-certificates || die "Installation des certificats CA impossible."
 if $WITH_MAIL && ! has_cmd sendmail && ! has_cmd mail; then
   mail_pkg="mailx"; if has_cmd apt-get; then mail_pkg=mailutils; fi
   install_pkg "$mail_pkg" || echo "⚠️  Client mail non installé : configurez-en un manuellement." >&2
@@ -145,8 +170,8 @@ fi
 
 install -d -m 0700 "$ETC"
 install -d -m 0755 "$LIB"
-install -m 0644 "$FILES_DIR/ssh-notify-common.sh" "$LIB/common.sh"
-install -m 0755 "$FILES_DIR/ssh-notify.sh" "$FILES_DIR/ssh-notify-report.sh" "$BIN/"
+put 0644 "$FILES_DIR/ssh-notify-common.sh" "$LIB/common.sh"
+for f in ssh-notify.sh ssh-notify-report.sh; do put 0755 "$FILES_DIR/$f" "$BIN/$f"; done
 [[ -f "$ENV_PATH" ]] || install -m 0600 "$FILES_DIR/.env.example" "$ENV_PATH"
 chown root:root "$ENV_PATH"; chmod 0600 "$ENV_PATH"
 

@@ -16,7 +16,7 @@ cp -a "$PAM" "$T/pam.orig"
 mkdir -p /run/sshd
 /usr/sbin/sshd -f /dev/null -p 2222 -h "$T/host" -o ListenAddress=127.0.0.1 -o UsePAM=yes -o PidFile="$T/pid" \
   -o AuthorizedKeysFile=/etc/ssh/e2e_keys -o PermitRootLogin=prohibit-password -o Subsystem="sftp internal-sftp"
-trap 'kill "$(cat "$T/pid")"; rm -rf "$T" /etc/ssh/e2e_keys; userdel -r e2euser 2>/dev/null' EXIT
+trap 'kill "$(cat "$T/pid")"; grep -qs "$T" /usr/sbin/curl && rm -f /usr/sbin/curl; rm -rf "$T" /etc/ssh/e2e_keys; userdel -r e2euser 2>/dev/null' EXIT
 O=(-i "$T/key" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
 run(){ ssh "${O[@]}" -p 2222 "$@" </dev/null; }
 
@@ -49,10 +49,21 @@ ok "IP journalisée" grep -q 'e2euser,.*,127.0.0.1,Local,LAN' "$LOG"
 echo NOTIFY_MODE=all >> "$ENV"
 run -T e2euser@127.0.0.1 'sleep 3'; ok "mode all" lines 3
 
-# Le réseau ne doit jamais retarder la connexion (192.0.2.0/24 ne répond pas).
-printf 'WEBHOOK=https://192.0.2.1/x\nTIMEOUT_SECS=8\n' >> "$ENV"
-s=$(date +%s%N); run -tt e2euser@127.0.0.1 true >/dev/null; ms=$(( ($(date +%s%N) - s) / 1000000 ))
-ok "connexion non bloquée (${ms} ms)" test "$ms" -lt 2000
+# curl factice (/usr/sbin précède /usr/bin dans le PATH du hook) : lent, puis en échec.
+[[ ! -e /usr/sbin/curl ]] || { echo "/usr/sbin/curl existe déjà"; exit 2; }
+printf '#!/bin/bash\ndate +%%s%%N >> %s/start\nsleep 3\ndate +%%s%%N >> %s/end\nexit 22\n' "$T" "$T" > /usr/sbin/curl
+chmod 755 /usr/sbin/curl
+printf 'WEBHOOK=https://discord.com/api/webhooks/1/abc\nLOG_FILE=/var/log/ssh-notify-e2e/sub/x.log\n' >> "$ENV"
+run -tt e2euser@127.0.0.1 'sleep 0.5' >/dev/null
+ok "connexion terminée pendant une requête lente" test -e "$T/start" -a ! -e "$T/end"
+ok "dossier du journal créé" test -s /var/log/ssh-notify-e2e/sub/x.log
+sleep 3
+run -tt e2euser@127.0.0.1 'sleep 0.5' >/dev/null
+ok "échec d'envoi : reconnexion non étouffée" test "$(wc -l < "$T/start")" = 2
+sleep 3; rm -rf /usr/sbin/curl /var/log/ssh-notify-e2e
+
+( flock 9; sleep 2 ) 9>/run/ssh-notify-install.lock & sleep 0.3
+ok "opérations simultanées refusées" no bash ssh-notify-install.sh -y; wait $!
 
 ok "désinstallation" bash ssh-notify-remove.sh
 ok "PAM sans résidu" no grep -q -i ssh-notify "$PAM"
