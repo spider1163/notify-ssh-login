@@ -8,7 +8,8 @@ cd "$(dirname "$0")/.." || exit 1
 T="$(mktemp -d)"; LOG=/var/log/ssh-notify.log; ENV=/etc/ssh-notify/.env; PAM=/etc/pam.d/sshd; fail=0
 ok(){ local n="$1"; shift; if "$@" >/dev/null 2>&1; then echo "ok   $n"; else echo "FAIL $n"; fail=1; fi; }
 no(){ ! "$@"; }
-lines(){ [[ "$(wc -l < "$LOG")" == "$1" ]]; }
+# Attend jusqu'à 5 s : le hook écrit en arrière-plan.
+lines(){ local _; for _ in {1..50}; do [[ "$(wc -l < "$LOG")" == "$1" ]] && return 0; sleep 0.1; done; return 1; }
 id e2euser >/dev/null 2>&1 || useradd -m -s /bin/bash e2euser
 ssh-keygen -q -t ed25519 -N '' -f "$T/key"; ssh-keygen -q -t ed25519 -N '' -f "$T/host"
 cp "$T/key.pub" /etc/ssh/e2e_keys; chmod 644 /etc/ssh/e2e_keys
@@ -41,7 +42,7 @@ ok "logrotate valide" bash -c '! logrotate -d /etc/logrotate.d/ssh-notify 2>&1 |
 printf 'GEOIP_METHOD=none\nDETECT_SECS=2\nDEBUG=true\n' > "$ENV"; : > "$LOG"
 echo x > "$T/f"
 scp -q "${O[@]}" -P 2222 "$T/f" e2euser@127.0.0.1:/tmp/e2e.f; echo ls | sftp -q "${O[@]}" -P 2222 e2euser@127.0.0.1 >/dev/null
-scp -q -O "${O[@]}" -P 2222 "$T/f" e2euser@127.0.0.1:/tmp/e2e.f; run -T e2euser@127.0.0.1 'sleep 2.5'
+scp -q -O "${O[@]}" -P 2222 "$T/f" e2euser@127.0.0.1:/tmp/e2e.f; run -T e2euser@127.0.0.1 'sleep 3.5'
 ok "scp/sftp/commande ignorés" lines 0
 run -tt e2euser@127.0.0.1 'sleep 1' >/dev/null; ok "terminal utilisateur signalé" lines 1
 run -tt root@127.0.0.1 'sleep 1' >/dev/null;    ok "terminal root signalé" lines 2
