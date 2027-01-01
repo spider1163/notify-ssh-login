@@ -53,9 +53,8 @@ PAM_LINE='session optional pam_exec.so type=open_session quiet seteuid /usr/loca
 
 has_cmd(){ command -v "$1" >/dev/null 2>&1; }
 
-valid_webhook(){
-  [[ "$1" =~ ^https://((ptb|canary)\.)?discord(app)?\.com/api/(v[0-9]+/)?webhooks/[0-9]+/[A-Za-z0-9_-]+(\?thread_id=[0-9]+)?$ ]]
-}
+# shellcheck source=files/ssh-notify-common.sh
+. "$FILES_DIR/ssh-notify-common.sh" || die "Manquant : $FILES_DIR/ssh-notify-common.sh"   # valid_webhook, load_config
 [[ -z "$WEBHOOK_NEW" ]] || valid_webhook "$WEBHOOK_NEW" || die "URL de webhook Discord invalide."
 
 # pkg install|remove paquet…
@@ -199,4 +198,6 @@ write_pam "$PAM_LINE"
 echo "✅ Installation terminée."
 echo "• Config :    $ENV_PATH"
 echo "• Sauvegarde PAM : $STATE/pam-sshd.bak"
-has_webhook || echo "⚠️  Aucun webhook défini : journal CSV seulement."
+load_config "$ENV_PATH"
+if [[ -z "$WEBHOOK" ]]; then echo "⚠️  Aucun webhook défini : journal CSV seulement."
+elif ! valid_webhook "$WEBHOOK"; then echo "⚠️  Webhook non Discord dans $ENV_PATH : aucune notification ne sera envoyée."; fi

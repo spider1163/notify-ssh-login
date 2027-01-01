@@ -14,7 +14,7 @@
 - L'URL du webhook et le contenu n'apparaissent plus dans la liste des processus.
 - `.env` est analysé comme du texte au lieu d'être exécuté en root ; droits 0600.
 - `bash -p` : l'environnement PAM ne peut plus injecter de code via `BASH_ENV`.
-- HTTPS et TLS 1.2 minimum ; URL de webhook et IP validées.
+- HTTPS et TLS 1.2 minimum ; IP validées. Seules les URL de webhook Discord sont acceptées, même écrites à la main dans `.env` (les relais ne fonctionnent plus).
 - Données externes (GeoIP) nettoyées avant le journal CSV et Discord ; mentions désactivées.
 - IPv6 locales reconnues, donc plus envoyées aux services GeoIP.
 - Service systemd isolé, CI avec actions épinglées par SHA.

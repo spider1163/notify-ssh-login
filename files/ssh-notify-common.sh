@@ -98,10 +98,16 @@ within_quiet_hours(){
 # L'API Discord sans version retombe sur une version dépréciée : on fixe la v10.
 normalize_webhook(){ printf '%s' "${1/#"${1%%/api/webhooks/*}/api/webhooks/"/"${1%%/api/webhooks/*}/api/v10/webhooks/"}"; }
 
+# Seules les adresses de webhook Discord sont acceptées : aucune donnée ne part ailleurs.
+valid_webhook(){
+  [[ "$1" =~ ^https://((ptb|canary)\.)?discord(app)?\.com/api/(v[0-9]+/)?webhooks/[0-9]+/[A-Za-z0-9_-]+(\?thread_id=[0-9]+)?$ ]]
+}
+
 # post_webhook <json> — l'URL (secrète) et le contenu n'apparaissent jamais dans `ps`.
 post_webhook(){
-  local url; url="$(normalize_webhook "$WEBHOOK")"
-  [[ "$url" =~ ^https://[^[:space:]\"\\]+$ ]] || { log_warn "discord: URL de webhook invalide"; return 1; }
+  local url
+  valid_webhook "$WEBHOOK" || { log_warn "discord: WEBHOOK refusé, ce n'est pas une URL de webhook Discord"; return 1; }
+  url="$(normalize_webhook "$WEBHOOK")"
   curl -q --config <(printf 'url = "%s"\n' "$url") \
     --proto '=https' --tlsv1.2 --silent --fail --output /dev/null \
     --max-time "$TIMEOUT_SECS" --retry "$RETRY_COUNT" --retry-connrefused --retry-max-time 60 \

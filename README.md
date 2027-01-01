@@ -84,7 +84,7 @@ Ce que fait l’installateur :
 Les clés importantes :
 
 ```ini
-WEBHOOK=""                  # URL Discord
+WEBHOOK=""                  # URL de webhook Discord (toute autre adresse est refusée)
 NOTIFY_MODE="interactive"   # interactive | all (toute session, scp/sftp compris)
 QUIET_HOURS=""              # heures muettes, ex. "23-6" (vide = désactivé)
 LOCAL_POLICY="label"        # label | mute | notify (comportement en LAN)

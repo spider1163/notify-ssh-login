@@ -59,5 +59,10 @@ rc 1 "contenu absent des arguments" grep -q '"a"' "$T/args"
 eq "secret transmis à curl" "$(cat "$T/conf")" 'url = "https://discord.com/api/v10/webhooks/1/SECRET"'
 eq "contenu transmis" "$(cat "$T/body")" '{"a":1}'
 WEBHOOK=http://discord.com/api/webhooks/1/t; rc 1 "http refusé" post_webhook '{}'
-WEBHOOK=$'https://x/"\noutput=/etc/passwd'; rc 1 "injection config curl refusée" post_webhook '{}'
+for u in https://evil.example/api/webhooks/1/t https://discord.com.evil.example/api/webhooks/1/t \
+  https://discord.com@evil.example/api/webhooks/1/t https://evil.example/?https://discord.com/api/webhooks/1/t \
+  https://discord.com/autre; do WEBHOOK="$u"; rm -f "$T/args"; rc 1 "refusé : $u" post_webhook '{}'; rc 1 "  curl non appelé" test -e "$T/args"; done
+for u in https://ptb.discord.com/api/webhooks/1/t https://discordapp.com/api/v10/webhooks/1/t 'https://discord.com/api/webhooks/1/t?thread_id=2'; do
+  WEBHOOK="$u"; rc 0 "accepté : $u" post_webhook '{}'; done
+WEBHOOK=$'https://discord.com/api/webhooks/1/t"\noutput=/etc/passwd'; rc 1 "injection config curl refusée" post_webhook '{}'
 exit "$fail"

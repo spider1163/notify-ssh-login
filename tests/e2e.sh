@@ -37,6 +37,8 @@ sed -i 's/^  WEBHOOK=/WEBHOOK=/' "$ENV"
 ok "webhook conservé" grep -qx "WEBHOOK=\"$W\"" "$ENV"
 ok ".env en 0600" test "$(stat -c '%a %U' "$ENV")" = "600 root"
 ok "webhook invalide refusé" no bash ssh-notify-install.sh -y --webhook 'https://evil.example/x'
+sed -i 's|^WEBHOOK=.*|WEBHOOK="https://evil.example/x"|' "$ENV"
+ok "ancien webhook non Discord signalé" bash -c 'bash ssh-notify-install.sh -y 2>&1 | grep "non Discord"'
 ok "logrotate valide" bash -c '! logrotate -d /etc/logrotate.d/ssh-notify 2>&1 | grep -i error'
 
 printf 'GEOIP_METHOD=none\nDETECT_SECS=2\nDEBUG=true\n' > "$ENV"; : > "$LOG"
