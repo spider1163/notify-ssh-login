@@ -142,7 +142,6 @@ if $REMOVE; then
   if $PURGE_PKGS && [[ -s "$STATE/packages" ]]; then
     mapfile -t added < "$STATE/packages"
     if ! pkg remove "${added[@]}" 9>&-; then
-      rm -f "$STATE"/pam*
       die "Paquets non supprimés : ${added[*]}. Relancez avec --remove --purge-packages."
     fi
   fi

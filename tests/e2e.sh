@@ -68,6 +68,9 @@ sleep 3; rm -rf /usr/sbin/curl /var/log/ssh-notify-e2e
 ( flock 9; sleep 2 ) 9>/run/ssh-notify-install.lock & sleep 0.3
 ok "opérations simultanées refusées" no bash ssh-notify-install.sh -y; wait $!
 
+echo paquet-inexistant > /var/lib/ssh-notify/packages
+ok "purge ratée signalée" no bash ssh-notify-remove.sh --purge-packages
+ok "purge ratée : sauvegarde PAM et liste conservées" test -s /var/lib/ssh-notify/pam-sshd.bak -a -s /var/lib/ssh-notify/packages
 ok "désinstallation" bash ssh-notify-remove.sh
 ok "PAM sans résidu" no grep -q -i ssh-notify "$PAM"
 ok "PAM : reste intact" diff -B "$T/pam.orig" "$PAM"
