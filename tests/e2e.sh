@@ -3,7 +3,7 @@
 # MODIFIE LE SYSTÈME : machine jetable uniquement (CI, conteneur). Nécessite root.
 # shellcheck disable=SC2317  # fonctions appelées via ok()
 set -uo pipefail
-[[ "${CI:-}${E2E_DISPOSABLE:-}" && $EUID -eq 0 ]] || { echo "Root et E2E_DISPOSABLE=1 requis (machine jetable)."; exit 2; }
+[[ "${E2E_DISPOSABLE:-}" == 1 && $EUID -eq 0 ]] || { echo "Root et E2E_DISPOSABLE=1 requis (machine jetable)."; exit 2; }
 cd "$(dirname "$0")/.." || exit 1
 T="$(mktemp -d)"; LOG=/var/log/ssh-notify.log; ENV=/etc/ssh-notify/.env; PAM=/etc/pam.d/sshd; fail=0
 ok(){ local n="$1"; shift; if "$@" >/dev/null 2>&1; then echo "ok   $n"; else echo "FAIL $n"; fail=1; fi; }
@@ -27,6 +27,12 @@ echo "$W" > "$T/hook"
 ok "installation" bash ssh-notify-install.sh -y --webhook-file "$T/hook"
 ok "réinstallation" bash ssh-notify-install.sh -y
 ok "une seule ligne PAM" test "$(grep -c ssh-notify.sh "$PAM")" = 1
+cp /var/lib/ssh-notify/pam-sshd.bak "$T/bak1"; sed -i 's/ quiet seteuid/ seteuid/' "$PAM"
+bash ssh-notify-install.sh -y >/dev/null 2>&1
+ok "sauvegarde PAM jamais écrasée" cmp "$T/bak1" /var/lib/ssh-notify/pam-sshd.bak
+sed -i 's/^WEBHOOK=/  WEBHOOK=/' "$ENV"
+ok "webhook indenté reconnu" bash -c '! bash ssh-notify-install.sh -y 2>&1 | grep "Aucun webhook"'
+sed -i 's/^  WEBHOOK=/WEBHOOK=/' "$ENV"
 ok "webhook conservé" grep -qx "WEBHOOK=\"$W\"" "$ENV"
 ok ".env en 0600" test "$(stat -c '%a %U' "$ENV")" = "600 root"
 ok "webhook invalide refusé" no bash ssh-notify-install.sh -y --webhook 'https://evil.example/x'
@@ -51,6 +57,7 @@ ok "connexion non bloquée (${ms} ms)" test "$ms" -lt 2000
 ok "désinstallation" bash ssh-notify-remove.sh
 ok "PAM sans résidu" no grep -q -i ssh-notify "$PAM"
 ok "PAM : reste intact" diff -B "$T/pam.orig" "$PAM"
-ok "fichiers supprimés" no ls -d /etc/ssh-notify /usr/local/lib/ssh-notify /usr/local/bin/ssh-notify.sh /var/lib/ssh-notify "$LOG"
+for f in /etc/ssh-notify /usr/local/lib/ssh-notify /usr/local/bin/ssh-notify.sh /usr/local/bin/ssh-notify-report.sh \
+  /etc/logrotate.d/ssh-notify /var/lib/ssh-notify "$LOG"; do ok "supprimé : $f" no test -e "$f"; done
 ok "connexion après désinstallation" run e2euser@127.0.0.1 true
 exit "$fail"

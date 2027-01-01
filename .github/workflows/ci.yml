@@ -16,4 +16,4 @@ jobs:
       - run: shellcheck -x -P . *.sh files/*.sh tests/*.sh
       - run: bash tests/unit.sh
       - run: sudo apt-get update -q && sudo apt-get install -qy openssh-server logrotate
-      - run: sudo CI=1 bash tests/e2e.sh
+      - run: sudo E2E_DISPOSABLE=1 bash tests/e2e.sh

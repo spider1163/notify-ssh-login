@@ -88,7 +88,10 @@ write_pam(){
     "$PAM_FILE" > "$tmp"
   if [[ -n "${1:-}" ]]; then printf '# SSH-Notify\n%s\n' "$1" >> "$tmp"; fi
   if ! cmp -s "$tmp" "$PAM_FILE"; then
-    cp -a "$PAM_FILE" "$STATE/pam-sshd.bak"
+    # Ne remplace jamais une sauvegarde saine par un fichier contenant déjà notre hook.
+    if [[ ! -e "$STATE/pam-sshd.bak" ]] || ! grep -q 'ssh-notify\.sh' "$PAM_FILE"; then
+      cp -a "$PAM_FILE" "$STATE/pam-sshd.bak"
+    fi
     # cp -a puis cat : conserve propriétaire, mode et contexte SELinux avant le mv atomique.
     cp -a "$PAM_FILE" "$PAM_FILE.ssh-notify.tmp"
     cat "$tmp" > "$PAM_FILE.ssh-notify.tmp"
@@ -105,6 +108,8 @@ save_webhook(){
   chmod 0600 "$tmp"; mv -f "$tmp" "$ENV_PATH"
   echo "✅ Webhook enregistré dans $ENV_PATH"
 }
+
+has_webhook(){ grep -qE '^[[:space:]]*WEBHOOK[[:space:]]*=[[:space:]]*"?[^"[:space:]]' "$ENV_PATH"; }
 
 install -d -m 0700 "$STATE"
 
@@ -145,7 +150,7 @@ install -m 0755 "$FILES_DIR/ssh-notify.sh" "$FILES_DIR/ssh-notify-report.sh" "$B
 [[ -f "$ENV_PATH" ]] || install -m 0600 "$FILES_DIR/.env.example" "$ENV_PATH"
 chown root:root "$ENV_PATH"; chmod 0600 "$ENV_PATH"
 
-if [[ -z "$WEBHOOK_NEW" ]] && ! $ASSUME_Y && [[ -t 0 && -t 1 ]] && ! grep -qE '^[[:space:]]*WEBHOOK[[:space:]]*=[[:space:]]*"?[^"[:space:]]' "$ENV_PATH"; then
+if [[ -z "$WEBHOOK_NEW" ]] && ! $ASSUME_Y && [[ -t 0 && -t 1 ]] && ! has_webhook; then
   read -rsp "URL du webhook Discord (saisie masquée, vide pour ignorer) : " WEBHOOK_NEW || true; echo
   [[ -z "$WEBHOOK_NEW" ]] || valid_webhook "$WEBHOOK_NEW" || die "URL de webhook Discord invalide. Relancez l'installateur."
 fi
@@ -169,4 +174,4 @@ write_pam "$PAM_LINE"
 echo "✅ Installation terminée."
 echo "• Config :    $ENV_PATH"
 echo "• Sauvegarde PAM : $STATE/pam-sshd.bak"
-grep -qE '^WEBHOOK="?[^"]' "$ENV_PATH" || echo "⚠️  Aucun webhook défini : journal CSV seulement."
+has_webhook || echo "⚠️  Aucun webhook défini : journal CSV seulement."
