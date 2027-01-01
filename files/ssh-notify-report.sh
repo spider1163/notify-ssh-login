@@ -1,75 +1,68 @@
-#!/usr/bin/env bash
-set -Eeuo pipefail
-ENV_FILE="/etc/ssh-notify/.env"
-[[ -r "$ENV_FILE" ]] && source "$ENV_FILE"
+#!/bin/bash -p
+# SSH-Notify — rapport des 7 derniers jours (Discord et/ou e-mail).
+set -uo pipefail
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+umask 077
 
-LOG_FILE="${LOG_FILE:-/var/log/ssh-notify.log}"
-MAIL_TO="${MAIL_TO:-}"
-MAIL_FROM="${MAIL_FROM:-"ssh-notify@$(hostname -f)"}"
-MAIL_SUBJECT="${MAIL_SUBJECT:-"[SSH-Notify] Rapport hebdomadaire"}"
-WEBHOOK="${WEBHOOK:-}"
+# shellcheck source=files/ssh-notify-common.sh
+. /usr/local/lib/ssh-notify/common.sh || exit 1
+load_config "$CONFIG_FILE"
+[[ -n "$WEBHOOK$MAIL_TO" ]] || exit 0
 
-since_iso="$(date -u -d '7 days ago' +'%Y-%m-%dT%H:%M:%SZ')"
-now_local="$(date +'%F %T')"
+since="$(date -u -d '7 days ago' +'%Y-%m-%dT%H:%M:%SZ')"
 host="$(hostname -f 2>/dev/null || hostname)"
 
-[[ ! -f "$LOG_FILE" ]] && exit 0
-mapfile -t lines < <(awk -F, -v since="$since_iso" '$1>=since' "$LOG_FILE")
-total="${#lines[@]}"
+# Inclut les archives : logrotate tourne aussi chaque semaine, le journal courant ne suffit pas.
+entries="$(find "$(dirname "$LOG_FILE")" -maxdepth 1 -type f -name "$(basename "$LOG_FILE")*" -mtime -8 \
+  -exec gzip -cdf {} + | awk -F, -v since="$since" 'NF >= 4 && $1 "" >= since "" {print $1 "," $2 "," $4}' | sort)"
+total=0; [[ -n "$entries" ]] && total="$(wc -l <<<"$entries")"
 
-declare -A ipCount userCount ipFirst ipLast
-for l in "${lines[@]}"; do
-  ts="${l%%,*}"; rest="${l#*,}"
-  user="${rest%%,*}"; rest="${rest#*,}"
-  hostf="${rest%%,*}"; rest="${rest#*,}"
-  ip="${rest%%,*}"
-  ipCount["$ip"]=$(( ${ipCount["$ip"]:-0} + 1 ))
-  userCount["$user"]=$(( ${userCount["$user"]:-0} + 1 ))
-  ipFirst["$ip"]="${ipFirst["$ip"]:-$ts}"
-  ipLast["$ip"]="$ts"
-done
-
-topN() { declare -n ref="${1}Count"; for k in "${!ref[@]}"; do echo "${ref[$k]} $k"; done | sort -nr | head -5; }
-top_ip="$(topN ip)"; top_user="$(topN user)"
-
-report_text=$(cat <<EOF2
-Rapport SSH-Notify — $host
-Période: 7 derniers jours
-Généré: $now_local
-
-Total connexions: $total
-
-Top IP:
-$(printf '%s\n' "$top_ip" | awk '{printf "  - %s (%s)\n",$2,$1}')
-
-Top utilisateurs:
-$(printf '%s\n' "$top_user" | awk '{printf "  - %s (%s)\n",$2,$1}')
-
-Détails IP (première/dernière vue):
-$(for k in "${!ipCount[@]}"; do printf "  - %s: %s hits, %s → %s\n" "$k" "${ipCount[$k]}" "${ipFirst[$k]}" "${ipLast[$k]}"; done | sort -k2nr)
-EOF2
-)
-
-send_email() {
-  command -v sendmail >/dev/null 2>&1 || command -v mail >/dev/null 2>&1 || return 1
-  if command -v sendmail >/dev/null 2>&1; then
-    {
-      printf "From: %s\nTo: %s\nSubject: %s\nContent-Type: text/plain; charset=UTF-8\n\n" "$MAIL_FROM" "$MAIL_TO" "$MAIL_SUBJECT"
-      printf "%s\n" "$report_text"
-    } | sendmail -t
-  else
-    printf "%s\n" "$report_text" | mail -a "From: $MAIL_FROM" -s "$MAIL_SUBJECT" "$MAIL_TO"
-  fi
+top(){ # <colonne> — 5 valeurs les plus fréquentes, « nombre valeur »
+  [[ -n "$entries" ]] && cut -d, -f"$1" <<<"$entries" | sort | uniq -c | sort -k1,1nr | head -n 5
 }
+top_ip="$(top 3)"; top_user="$(top 2)"
+fmt(){ awk -v pre="$2" -v q="$3" 'NF {printf "%s%s%s%s (%s)\n", pre, q, $2, q, $1}' <<<"$1"; }
 
-[[ -n "$MAIL_TO" ]] && send_email || true
+status=0
+if [[ -n "$MAIL_TO" ]]; then
+  from="$(expand_hostname "$MAIL_FROM" "$host")"
+  body="Rapport SSH-Notify — $host
+Période : 7 derniers jours
+Généré : $(date +'%F %T')
+
+Total connexions : $total
+
+Top IP :
+$(fmt "$top_ip" '  - ' '')
+
+Top utilisateurs :
+$(fmt "$top_user" '  - ' '')
+
+Détails IP (première/dernière vue) :
+$(awk -F, 'NF {if (!n[$3]++) first[$3]=$1; last[$3]=$1}
+  END {for (i in n) printf "%d\t  - %s: %d hits, %s → %s\n", n[i], i, n[i], first[i], last[i]}' <<<"$entries" \
+  | sort -k1,1nr | cut -f2-)"
+  if command -v sendmail >/dev/null; then
+    printf 'From: %s\nTo: %s\nSubject: %s\nMIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\n\n%s\n' \
+      "$from" "$MAIL_TO" "$MAIL_SUBJECT" "$body" | sendmail -t -i || status=1
+  elif command -v mail >/dev/null; then
+    mail -a "From: $from" -s "$MAIL_SUBJECT" "$MAIL_TO" <<<"$body" || status=1
+  else
+    echo "MAIL_TO est défini mais ni sendmail ni mail n'est installé" >&2; status=1
+  fi
+fi
 
 if [[ -n "$WEBHOOK" ]]; then
-  desc=$(printf "Total: **%s** connexions (7 jours)\n\n**Top IP**\n%s\n\n**Top users**\n%s\n" \
-    "$total" \
-    "$(printf '%s\n' "$top_ip"   | awk '{printf "• `%s` (%s)\n",$2,$1}')" \
-    "$(printf '%s\n' "$top_user" | awk '{printf "• `%s` (%s)\n",$2,$1}')")
-  payload=$(jq -n --arg title "Rapport hebdomadaire SSH ($host)" --arg description "$desc" --arg ts "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" \
-    '{ embeds: [{ color: 3447003, title: $title, description: $description, timestamp: $ts }] }')
-  curl -m 6 -fsS -H "Content-Type: application/json" -d "$payload" "$WEBHOOK" >/dev/null || true
+  desc="Total: **$total** connexions (7 jours)
+
+**Top IP**
+$(fmt "$top_ip" '• ' '`')
+
+**Top users**
+$(fmt "$top_user" '• ' '`')"
+  payload="$(jq -n --arg title "Rapport hebdomadaire SSH ($host)" --arg desc "$desc" \
+    --arg ts "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" \
+    '{allowed_mentions:{parse:[]}, embeds:[{color:3447003, title:$title, description:$desc, timestamp:$ts}]}')"
+  post_webhook "$payload" || { echo "Échec de l'envoi Discord" >&2; status=1; }
 fi
+exit "$status"

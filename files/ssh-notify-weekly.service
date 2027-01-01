@@ -1,6 +1,25 @@
 [Unit]
 Description=SSH-Notify — service de rapport hebdomadaire
+Wants=network-online.target
+After=network-online.target
 
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/ssh-notify-report.sh
+TimeoutStartSec=5min
+UMask=0077
+# /var reste accessible en écriture : sendmail doit pouvoir déposer dans sa file.
+ProtectSystem=full
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native

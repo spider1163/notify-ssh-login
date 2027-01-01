@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Test de bout en bout : vraie installation + vrai sshd (port 2222).
+# MODIFIE LE SYSTÈME : machine jetable uniquement (CI, conteneur). Nécessite root.
+# shellcheck disable=SC2317  # fonctions appelées via ok()
+set -uo pipefail
+[[ "${CI:-}${E2E_DISPOSABLE:-}" && $EUID -eq 0 ]] || { echo "Root et E2E_DISPOSABLE=1 requis (machine jetable)."; exit 2; }
+cd "$(dirname "$0")/.." || exit 1
+T="$(mktemp -d)"; LOG=/var/log/ssh-notify.log; ENV=/etc/ssh-notify/.env; PAM=/etc/pam.d/sshd; fail=0
+ok(){ local n="$1"; shift; if "$@" >/dev/null 2>&1; then echo "ok   $n"; else echo "FAIL $n"; fail=1; fi; }
+no(){ ! "$@"; }
+lines(){ [[ "$(wc -l < "$LOG")" == "$1" ]]; }
+id e2euser >/dev/null 2>&1 || useradd -m -s /bin/bash e2euser
+ssh-keygen -q -t ed25519 -N '' -f "$T/key"; ssh-keygen -q -t ed25519 -N '' -f "$T/host"
+cp "$T/key.pub" /etc/ssh/e2e_keys; chmod 644 /etc/ssh/e2e_keys
+cp -a "$PAM" "$T/pam.orig"
+mkdir -p /run/sshd
+/usr/sbin/sshd -f /dev/null -p 2222 -h "$T/host" -o ListenAddress=127.0.0.1 -o UsePAM=yes -o PidFile="$T/pid" \
+  -o AuthorizedKeysFile=/etc/ssh/e2e_keys -o PermitRootLogin=prohibit-password -o Subsystem="sftp internal-sftp"
+trap 'kill "$(cat "$T/pid")"; rm -rf "$T" /etc/ssh/e2e_keys; userdel -r e2euser 2>/dev/null' EXIT
+O=(-i "$T/key" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
+run(){ ssh "${O[@]}" -p 2222 "$@" </dev/null; }
+
+# Ancienne version présente : sa ligne PAM doit être remplacée, pas doublée.
+printf '\n# SSH-Notify\nsession optional pam_exec.so seteuid /usr/local/bin/ssh-notify.sh\n' >> "$PAM"
+W=https://discord.com/api/webhooks/1/abc
+echo "$W" > "$T/hook"
+ok "installation" bash ssh-notify-install.sh -y --webhook-file "$T/hook"
+ok "réinstallation" bash ssh-notify-install.sh -y
+ok "une seule ligne PAM" test "$(grep -c ssh-notify.sh "$PAM")" = 1
+ok "webhook conservé" grep -qx "WEBHOOK=\"$W\"" "$ENV"
+ok ".env en 0600" test "$(stat -c '%a %U' "$ENV")" = "600 root"
+ok "webhook invalide refusé" no bash ssh-notify-install.sh -y --webhook 'https://evil.example/x'
+ok "logrotate valide" bash -c '! logrotate -d /etc/logrotate.d/ssh-notify 2>&1 | grep -i error'
+
+printf 'GEOIP_METHOD=none\nDETECT_SECS=2\nDEBUG=true\n' > "$ENV"; : > "$LOG"
+echo x > "$T/f"
+scp -q "${O[@]}" -P 2222 "$T/f" e2euser@127.0.0.1:/tmp/e2e.f; echo ls | sftp -q "${O[@]}" -P 2222 e2euser@127.0.0.1 >/dev/null
+scp -q -O "${O[@]}" -P 2222 "$T/f" e2euser@127.0.0.1:/tmp/e2e.f; run -T e2euser@127.0.0.1 'sleep 2.5'
+ok "scp/sftp/commande ignorés" lines 0
+run -tt e2euser@127.0.0.1 'sleep 1' >/dev/null; ok "terminal utilisateur signalé" lines 1
+run -tt root@127.0.0.1 'sleep 1' >/dev/null;    ok "terminal root signalé" lines 2
+ok "IP journalisée" grep -q 'e2euser,.*,127.0.0.1,Local,LAN' "$LOG"
+echo NOTIFY_MODE=all >> "$ENV"
+run -T e2euser@127.0.0.1 'sleep 3'; ok "mode all" lines 3
+
+# Le réseau ne doit jamais retarder la connexion (192.0.2.0/24 ne répond pas).
+printf 'WEBHOOK=https://192.0.2.1/x\nTIMEOUT_SECS=8\n' >> "$ENV"
+s=$(date +%s%N); run -tt e2euser@127.0.0.1 true >/dev/null; ms=$(( ($(date +%s%N) - s) / 1000000 ))
+ok "connexion non bloquée (${ms} ms)" test "$ms" -lt 2000
+
+ok "désinstallation" bash ssh-notify-remove.sh
+ok "PAM sans résidu" no grep -q -i ssh-notify "$PAM"
+ok "PAM : reste intact" diff -B "$T/pam.orig" "$PAM"
+ok "fichiers supprimés" no ls -d /etc/ssh-notify /usr/local/lib/ssh-notify /usr/local/bin/ssh-notify.sh /var/lib/ssh-notify "$LOG"
+ok "connexion après désinstallation" run e2euser@127.0.0.1 true
+exit "$fail"
