@@ -141,6 +141,7 @@ sudo tail -n 50 /var/log/ssh-notify.debug.log
 Un timer systemd lance `/usr/local/bin/ssh-notify-report.sh` chaque **dimanche 06:00** :
 
 * Résumé envoyé sur Discord (si `WEBHOOK` est défini)
+* Envoyé même s’il n’y a eu aucune connexion ou si le journal est absent (« 0 connexion ») : si vous ne recevez rien, c’est une panne
 * Envoi e-mail si `MAIL_TO` est renseigné et un client mail installé (`--with-mail`)
 
 Gérer le timer :

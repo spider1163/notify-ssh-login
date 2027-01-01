@@ -24,6 +24,7 @@
 - API Discord v10 au lieu de la version implicite, dépréciée.
 - L'anti-doublon ne supprime plus que la notification, pas la ligne du journal.
 - `QUIET_HOURS` vide par défaut (auparavant 23 h – 6 h). Les `.env` existants sont conservés.
+- Le rapport hebdomadaire est envoyé même sans journal ou sans connexion (« 0 connexion ») : son absence signale une panne.
 - Client mail installé seulement avec `--with-mail`.
 
 ### Ajouté
