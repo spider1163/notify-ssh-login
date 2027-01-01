@@ -1,152 +1,153 @@
-#!/usr/bin/env bash
-# SSH-Notify — notifie uniquement les sessions SSH interactives (pas SFTP/SCP/rsync).
-set -Eeuo pipefail
+#!/bin/bash -p
+# SSH-Notify — hook PAM open_session pour sshd.
+# `-p` : ignore BASH_ENV et les fonctions venant de l'environnement PAM.
+# Ne bloque jamais la connexion : le travail est fait en arrière-plan, sortie toujours 0.
+set -uo pipefail
 export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+umask 077
 
-ENV_FILE="/etc/ssh-notify/.env"
-[[ -r "$ENV_FILE" ]] && source "$ENV_FILE"
+[[ "${PAM_SERVICE:-}" == sshd && "${PAM_TYPE:-}" == open_session ]] || exit 0
 
-# Défauts
-BOTNAME="${BOTNAME:-SSH-Notify}"
-AVATAR_URL="${AVATAR_URL:-}"
-WEBHOOK="${WEBHOOK:-}"
-LOG_FILE="${LOG_FILE:-/var/log/ssh-notify.log}"
-TIMEOUT_SECS="${TIMEOUT_SECS:-8}"
-RETRY_COUNT="${RETRY_COUNT:-2}"
-QUIET_HOURS="${QUIET_HOURS:-}"
-ONLY_ROOT="${ONLY_ROOT:-false}"
-EXCLUDE_USERS="${EXCLUDE_USERS:-}"
-GEOIP_METHOD="${GEOIP_METHOD:-auto}"   # auto | ipapi | ipinfo | none
-DEDUP_WINDOW_SECS="${DEDUP_WINDOW_SECS:-10}"
-LOCAL_POLICY="${LOCAL_POLICY:-label}"   # label | mute | notify
-LOCAL_GEOIP="${LOCAL_GEOIP:-false}"
-SHOW_IFACE_LOCAL="${SHOW_IFACE_LOCAL:-true}"
-DEBUG="${DEBUG:-false}"
-DEBUG_LOG="${DEBUG_LOG:-/var/log/ssh-notify.debug.log}"
+# shellcheck source=files/ssh-notify-common.sh
+. /usr/local/lib/ssh-notify/common.sh || exit 0
+load_config "$CONFIG_FILE"
 
-# Assurer logs
-mkdir -p "$(dirname "$LOG_FILE")" "$(dirname "$DEBUG_LOG")" 2>/dev/null || true
-touch "$LOG_FILE" "$DEBUG_LOG" 2>/dev/null || true
-chmod 0640 "$LOG_FILE" "$DEBUG_LOG" 2>/dev/null || true
-log_debug(){ [[ "$DEBUG" == "true" ]] && printf '%s | %s\n' "$(date +'%F %T')" "$*" >> "$DEBUG_LOG" 2>/dev/null || true; }
+USER_NAME="$(clean "${PAM_USER:-unknown}")"
+SSHD_PID="$PPID"
+CACHE_DIR="/run/ssh-notify"
 
-# 👍 Ne s'exécute QUE pour le service PAM 'sshd'
-if [[ "${PAM_SERVICE:-}" != "sshd" ]]; then
-  log_debug "exit: PAM_SERVICE='${PAM_SERVICE:-}' != sshd"
-  exit 0
-fi
+[[ "$ONLY_ROOT" == true && "$USER_NAME" != root ]] && exit 0
+read -ra excluded <<<"$EXCLUDE_USERS"
+for u in ${excluded[@]+"${excluded[@]}"}; do [[ "$USER_NAME" == "$u" ]] && exit 0; done
 
-# Contexte
-PAMTYPE="${PAM_TYPE:-}"; USER_NAME="${PAM_USER:-${USER:-unknown}}"
-RHOST="${PAM_RHOST:-}"; SSH_IP="${RHOST:-${SSH_CLIENT%% *}}"
-SSH_TTY_STR="${SSH_TTY:-}"; PAM_TTY_STR="${PAM_TTY:-}"
-ORIG_CMD="${SSH_ORIGINAL_COMMAND:-}"
-HOSTNAME_SHORT="$(hostname -s)"; HOSTNAME_FQDN="$(hostname -f 2>/dev/null || hostname)"
-TS_ISO="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"; TS_LOCAL="$(date +'%F %T')"
+# IP : sshd la donne dans SSH_CONNECTION ; PAM_RHOST peut être un nom si UseDNS=yes.
+SSH_IP="${SSH_CONNECTION:-}"; SSH_IP="${SSH_IP%% *}"
+is_ip "$SSH_IP" || SSH_IP="$(clean "${PAM_RHOST:-}")"
+[[ -n "$SSH_IP" ]] || { log_debug "exit: IP absente"; exit 0; }
 
-log_debug "start PAM_TYPE='$PAMTYPE' USER='$USER_NAME' RHOST='$RHOST' SSH_TTY='$SSH_TTY_STR' PAM_TTY='$PAM_TTY_STR' ORIG_CMD='${ORIG_CMD//[$'\r\n']/ }'"
-
-# 1) open_session seulement
-[[ "$PAMTYPE" != "open_session" ]] && { log_debug "exit: PAM_TYPE != open_session"; exit 0; }
-
-# 2) Bloquer transferts (SFTP/SCP/rsync)
-if [[ -n "$ORIG_CMD" ]] && grep -Eiq '(^|[[:space:]])(scp|rsync|sftp)([[:space:]]|$)' <<<"$ORIG_CMD"; then
-  log_debug "exit: ORIG_CMD transfer ($ORIG_CMD)"; exit 0
-fi
-PPID_CMD="$(tr -d '\0' < "/proc/${PPID:-0}/cmdline" 2>/dev/null || true)"
-if echo "$PPID_CMD" | grep -Eiq 'internal-sftp|sftp-server|scp|rsync'; then
-  log_debug "exit: parent transfer ($PPID_CMD)"; exit 0
-fi
-
-# 3) Session interactive (souple)
-is_interactive=false
-if [[ -n "$SSH_TTY_STR" ]]; then is_interactive=true
-elif [[ -n "$PAM_TTY_STR" && "$PAM_TTY_STR" != "notty" && "$PAM_TTY_STR" != "unknown" ]]; then is_interactive=true
-elif echo "$PPID_CMD" | grep -Eq 'sshd: .*@.*(pts|tty)'; then ! echo "$PPID_CMD" | grep -Eq 'notty' && is_interactive=true; fi
-$is_interactive || { log_debug "exit: non-interactive"; exit 0; }
-
-# 4) Filtres user/IP
-[[ "$ONLY_ROOT" == "true" && "$USER_NAME" != "root" ]] && { log_debug "exit: ONLY_ROOT"; exit 0; }
-for u in $EXCLUDE_USERS; do [[ "$USER_NAME" == "$u" ]] && { log_debug "exit: excluded user"; exit 0; }; done
-[[ -z "${SSH_IP:-}" ]] && { log_debug "exit: missing SSH_IP"; exit 0; }
-
-# 5) Type d'IP
-ip_is_private(){ [[ "$1" =~ ^10\. ]] || [[ "$1" =~ ^192\.168\. ]] || [[ "$1" =~ ^172\.(1[6-9]|2[0-9]|3[0-1])\. ]] || [[ "$1" =~ ^127\. ]] || [[ "$1" =~ ^169\.254\. ]]; }
-ip_is_cgnat(){ [[ "$1" =~ ^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\. ]]; }
-IS_PRIVATE=false; IS_CGNAT=false
-ip_is_private "$SSH_IP" && IS_PRIVATE=true
-$IS_PRIVATE || ip_is_cgnat "$SSH_IP" && IS_CGNAT=true
-CONN_TYPE="Internet (public)"; EMBED_COLOR=12976176
-$IS_PRIVATE && { CONN_TYPE="LAN (privé)"; EMBED_COLOR=9807270; }
-$IS_CGNAT && { CONN_TYPE="Public (CGNAT)"; EMBED_COLOR=10181046; }
-
-# 6) Anti-doublon
-CACHE_DIR="/run/ssh-notify"; mkdir -p "$CACHE_DIR" 2>/dev/null || true; chmod 0755 "$CACHE_DIR" || true
-SIG="${PAMTYPE}|${USER_NAME}|${SSH_IP}|${SSH_TTY_STR:-$PAM_TTY_STR}"
-HSH="$(printf '%s' "$SIG" | sha1sum | awk '{print $1}')"; FLAG="$CACHE_DIR/$HSH"
-now_ts="$(date +%s)"
-if [[ -f "$FLAG" ]]; then last_ts="$(stat -c %Y "$FLAG" 2>/dev/null || echo 0)"; (( now_ts - last_ts < DEDUP_WINDOW_SECS )) && { log_debug "exit: dedup"; exit 0; }; fi
-printf '%s\n' "$now_ts" > "$FLAG"
-
-# 7) Heures muettes
-within_quiet_hours(){ [[ -z "$QUIET_HOURS" ]] && return 1; IFS='-' read -r H1 H2 <<<"$QUIET_HOURS"; now=$((10#$(date +%H))); H1=$((10#$H1)); H2=$((10#$H2)); (( now%=24, H1%=24, H2%=24 )); if (( H1 <= H2 )); then (( now >= H1 && now < H2 )); else (( now >= H1 || now < H2 )); fi; }
-MUTED=false; within_quiet_hours && MUTED=true; $MUTED && log_debug "muted by QUIET_HOURS"
-
-# 8) GeoIP (auto-fallback)
-ISP="Unknown"; COUNTRY="Unknown"; CITY="Unknown"
-geoip_lookup(){
-  try_ipapi(){ data="$(curl -m "$TIMEOUT_SECS" -fsS "https://ipapi.co/${SSH_IP}/json/" || true)"; [[ -z "$data" ]] && return 1
-    ISP="$(jq -r '.org // .org_name // "Unknown"' <<<"$data" 2>/dev/null || echo Unknown)"
-    COUNTRY="$(jq -r '.country_name // .country // "Unknown"' <<<"$data" 2>/dev/null || echo Unknown)"
-    CITY="$(jq -r '.city // "Unknown"' <<<"$data" 2>/dev/null || echo Unknown)"
-    [[ "$ISP$COUNTRY$CITY" == *Unknown*Unknown*Unknown* ]] && return 1 || return 0; }
-  try_ipinfo(){ data="$(curl -m "$TIMEOUT_SECS" -fsS "https://ipinfo.io/${SSH_IP}/json" || true)"; [[ -z "$data" ]] && return 1
-    ISP="$(jq -r '.org // .org_name // "Unknown"' <<<"$data" 2>/dev/null || echo Unknown)"
-    COUNTRY="$(jq -r '.country // "Unknown"' <<<"$data" 2>/dev/null || echo Unknown)"
-    CITY="$(jq -r '.city // "Unknown"' <<<"$data" 2>/dev/null || echo Unknown)"
-    [[ "$ISP$COUNTRY$CITY" == *Unknown*Unknown*Unknown* ]] && return 1 || return 0; }
-  case "$GEOIP_METHOD" in
-    none) return 0;;
-    ipapi)  try_ipapi  || true ;;
-    ipinfo) try_ipinfo || true ;;
-    auto|"") try_ipapi || try_ipinfo || true ;;
-    *) try_ipapi || try_ipinfo || true ;;
-  esac
+# PAM s'ouvre AVANT que le client demande un terminal : impossible de savoir ici si
+# la session est interactive. sshd l'affiche ensuite dans le titre de son processus
+# (« sshd: user@pts/0 », ou « user@notty » pour scp/sftp/rsync/commande).
+# Affiche le tty et renvoie 0 ; renvoie 1 si non interactif.
+detect_tty(){
+  local children="/proc/$SSHD_PID/task/$SSHD_PID/children" pid pids title n=0 end=$((SECONDS + DETECT_SECS))
+  # Détection impossible : mieux vaut notifier que rater une connexion.
+  [[ -r "$children" ]] || { [[ -d "/proc/$SSHD_PID" ]] && echo "inconnu"; return; }
+  while (( SECONDS <= end )) && [[ -d "/proc/$SSHD_PID" ]]; do
+    pids=""; { read -r pids < "$children"; } 2>/dev/null
+    for pid in $SSHD_PID $pids; do
+      title=""; { IFS= read -r -d '' title < "/proc/$pid/cmdline"; } 2>/dev/null
+      if [[ "$title" =~ ^sshd[a-z-]*:\ .*@((pts/|tty)[A-Za-z0-9/]+) ]]; then
+        echo "${BASH_REMATCH[1]}"; return 0
+      fi
+    done
+    # Serré au début pour voir les sessions brèves, puis économe.
+    if (( ++n < 100 )); then sleep 0.01; else sleep 0.2; fi
+  done
+  return 1
 }
 
-IFACE_INFO=""
-if $IS_PRIVATE; then
-  [[ "$LOCAL_GEOIP" == "true" ]] && geoip_lookup || { ISP="Réseau local (RFC1918)"; COUNTRY="Local"; CITY="LAN"; }
-  if [[ "$SHOW_IFACE_LOCAL" == "true" ]] && command -v ip >/dev/null 2>&1; then
-    if ip route get "$SSH_IP" >/dev/null 2>&1; then
-      dev="$(ip route get "$SSH_IP" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
-      src="$(ip route get "$SSH_IP" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')"
-      [[ -n "$dev$src" ]] && IFACE_INFO="iface ${dev:-?}, src ${src:-?}"
-    fi
+# 0 si cette session a déjà été signalée dans la fenêtre anti-doublon.
+is_duplicate(){
+  (( DEDUP_WINDOW_SECS > 0 )) || return 1
+  local hash now last=0
+  install -d -m 0700 "$CACHE_DIR" 2>/dev/null || return 1
+  hash="$(printf '%s' "$1" | sha256sum)"; FLAG="$CACHE_DIR/${hash%% *}"
+  find "$CACHE_DIR" -type f -mmin +1440 -delete 2>/dev/null
+  exec 9>>"$FLAG" || return 1
+  flock 9 2>/dev/null
+  printf -v now '%(%s)T' -1
+  read -r last < "$FLAG"; [[ "$last" =~ ^[0-9]+$ ]] || last=0
+  (( now - last < DEDUP_WINDOW_SECS )) && return 0
+  echo "$now" > "$FLAG"; exec 9>&-
+  return 1
+}
+
+geoip_query(){ # <url> <filtre jq>
+  local out
+  out="$(curl -q --proto '=https' --tlsv1.2 --silent --fail --max-time "$TIMEOUT_SECS" --max-filesize 65536 "$1" \
+    | jq -er "[$2] | if all(. == null) then empty else map((. // \"Unknown\") | tostring | gsub(\"[\\u0000-\\u001f]\";\" \") | .[0:100]) | join(\"\\u001f\") end" 2>/dev/null)" || return 1
+  [[ -n "$out" ]] || return 1
+  IFS=$'\x1f' read -r ISP COUNTRY CITY <<<"$out"
+}
+geoip_lookup(){
+  is_ip "$SSH_IP" || return 1
+  if [[ "$GEOIP_METHOD" != ipinfo ]]; then
+    geoip_query "https://ipapi.co/$SSH_IP/json/" '.org, (.country_name // .country), .city' && return 0
+    [[ "$GEOIP_METHOD" == ipapi ]] && return 1
   fi
-else
-  geoip_lookup
-  $IS_CGNAT && [[ "$ISP" == "Unknown" ]] && ISP="CGNAT (souvent accès mobile/box)"
-fi
+  geoip_query "https://ipinfo.io/$SSH_IP/json" '.org, .country, .city'
+}
 
-# 9) Journal CSV
-log_debug "journal: write -> $LOG_FILE"
-printf '%s,%s,%s,%s,%s,%s,%s\n' "$TS_ISO" "$USER_NAME" "$HOSTNAME_FQDN" "$SSH_IP" "$COUNTRY" "$CITY" "$ISP" >> "$LOG_FILE" 2>>"$DEBUG_LOG" || log_debug "journal: write failed"
-chmod 0640 "$LOG_FILE" 2>>"$DEBUG_LOG" || true
-log_debug "journal: ok"
+build_payload(){
+  local desc
+  desc="**Détails**
+🔌 Type: $CONN_TYPE
+👤 Utilisateur: \`$USER_NAME\`
+🖥️ Hôte: \`$(hostname -s)\`
+🕐 Connexion: \`$TS_LOCAL\`
+🖲️ TTY: \`$TTY_NAME\`"
+  [[ -n "$IFACE_INFO" ]] && desc+=$'\n'"🔧 $IFACE_INFO"
+  desc+="
 
-# 10) Discord
-[[ "$MUTED" == "true" ]] && { log_debug "discord: muted"; exit 0; }
-[[ -z "$WEBHOOK" ]] && { log_debug "discord: WEBHOOK empty"; exit 0; }
-if $IS_PRIVATE && [[ "$LOCAL_POLICY" == "mute" ]]; then log_debug "discord: private+mute"; exit 0; fi
+**Adresse IP**
+📡 IP: \`$SSH_IP\`
+🌎 Pays: \`$(clean "$COUNTRY")\`
+🏙️ Ville: \`$(clean "$CITY")\`
+📠 ISP: \`$(clean "$ISP")\`"
+  jq -n --arg name "$BOTNAME" --arg icon "$AVATAR_URL" --arg title "$TITLE" \
+    --arg desc "$desc" --arg ts "$TS_ISO" --argjson color "$EMBED_COLOR" '
+    (if $icon == "" then {} else {icon_url:$icon} end) as $i
+    | {username:$name, allowed_mentions:{parse:[]},
+       embeds:[{color:$color, title:$title, description:$desc, timestamp:$ts,
+                author:({name:$name}+$i), footer:({text:$name}+$i)}
+               + (if $icon == "" then {} else {thumbnail:{url:$icon}} end)]}
+    + (if $icon == "" then {} else {avatar_url:$icon} end)'
+}
 
-extra_iface=""; [[ -n "$IFACE_INFO" ]] && extra_iface="$(printf '🔧 %s\n' "$IFACE_INFO")"
-desc=$(printf '**Détails**\n🔌 Type: %s\n👤 Utilisateur: `%s`\n🖥️ Hôte: `%s`\n🕐 Connexion: `%s`\n' "$CONN_TYPE" "$USER_NAME" "$HOSTNAME_SHORT" "$TS_LOCAL"; [[ -n "$SSH_TTY_STR$PAM_TTY_STR" ]] && printf '🖲️ TTY: `%s`\n' "${SSH_TTY_STR:-$PAM_TTY_STR}"; [[ -n "$extra_iface" ]] && printf '%s\n' "$extra_iface"; printf '\n**Adresse IP**\n📡 IP: `%s`\n🌎 Pays: `%s`\n🏙️ Ville: `%s`\n📠 ISP: `%s`' "$SSH_IP" "$COUNTRY" "$CITY" "$ISP")
-payload=$(jq -n --arg username "$BOTNAME" --arg avatar_url "$AVATAR_URL" --arg title "SSH Login (interactive)" --arg description "$desc" --arg ts "$TS_ISO" --argjson color "$EMBED_COLOR" '{username:$username,avatar_url:$avatar_url,embeds:[{color:$color,title:$title,thumbnail:{url:$avatar_url},author:{name:$username,icon_url:$avatar_url},footer:{text:$username,icon_url:$avatar_url},description:$description,timestamp:$ts}]}')
+worker(){
+  local class route
+  TS_ISO="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"; TS_LOCAL="$(date +'%F %T')"
+  TITLE="SSH Login (interactive)"
+  if ! TTY_NAME="$(detect_tty)"; then
+    [[ "$NOTIFY_MODE" == all ]] || { log_debug "exit: non interactif ($USER_NAME, $SSH_IP)"; return; }
+    TTY_NAME="aucun"; TITLE="SSH Login (non interactive)"
+  fi
 
-attempt=0
-until (( attempt > RETRY_COUNT )); do
-  if curl -m "$TIMEOUT_SECS" -fsS -H "Content-Type: application/json" -d "$payload" "$WEBHOOK" >/dev/null; then log_debug "discord: OK"; exit 0; fi
-  log_debug "discord: attempt $attempt failed"; attempt=$((attempt+1)); sleep 1
-done
-log_debug "discord: failed after retries"; exit 0
+  ISP="Unknown"; COUNTRY="Unknown"; CITY="Unknown"; IFACE_INFO=""
+  class="$(ip_class "$SSH_IP")"
+  case "$class" in
+    private) CONN_TYPE="LAN (privé)";      EMBED_COLOR=9807270;;
+    cgnat)   CONN_TYPE="Public (CGNAT)";   EMBED_COLOR=10181046;;
+    *)       CONN_TYPE="Internet (public)"; EMBED_COLOR=12976176;;
+  esac
+  if [[ "$class" == private && "$LOCAL_GEOIP" != true ]]; then
+    ISP="Réseau local"; COUNTRY="Local"; CITY="LAN"
+  elif [[ "$GEOIP_METHOD" != none ]]; then
+    geoip_lookup || log_warn "geoip: échec pour $SSH_IP"
+  fi
+  [[ "$class" == cgnat && "$ISP" == Unknown ]] && ISP="CGNAT (souvent accès mobile/box)"
+  if [[ "$class" == private && "$SHOW_IFACE_LOCAL" == true ]] && is_ip "$SSH_IP"; then
+    route="$(ip -o route get "$SSH_IP" 2>/dev/null)"
+    [[ "$route" =~ \ dev\ ([^ ]+) ]] && IFACE_INFO="iface ${BASH_REMATCH[1]}"
+    [[ "$route" =~ \ src\ ([^ ]+) ]] && IFACE_INFO+=", src ${BASH_REMATCH[1]}"
+  fi
+
+  printf '%s,%s,%s,%s,%s,%s,%s\n' "$TS_ISO" "$(csv_field "$USER_NAME")" \
+    "$(hostname -f 2>/dev/null || hostname)" "$(csv_field "$SSH_IP")" \
+    "$(csv_field "$COUNTRY")" "$(csv_field "$CITY")" "$(csv_field "$ISP")" >> "$LOG_FILE" \
+    || log_warn "journal: échec d'écriture dans $LOG_FILE"
+
+  [[ -n "$WEBHOOK" ]] || { log_debug "discord: WEBHOOK vide"; return; }
+  within_quiet_hours "$QUIET_HOURS" && { log_debug "discord: heures muettes"; return; }
+  [[ "$class" == private && "$LOCAL_POLICY" == mute ]] && { log_debug "discord: LAN muet"; return; }
+  is_duplicate "$USER_NAME|$SSH_IP|$TTY_NAME" && { log_debug "discord: doublon"; return; }
+  if post_webhook "$(build_payload)"; then log_debug "discord: OK"
+  else
+    # Une alerte non remise ne doit pas étouffer la suivante.
+    rm -f "${FLAG:-}"; log_warn "discord: échec de l'envoi ($USER_NAME, $SSH_IP)"
+  fi
+}
+
+worker </dev/null >/dev/null 2>&1 &
+exit 0

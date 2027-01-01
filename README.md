@@ -6,25 +6,24 @@
 
 **SSH-Notify** envoie une notification Discord à chaque **connexion SSH interactive** (shell) sur votre serveur — plus de spam lors des transferts **SFTP/SCP/rsync**.
 
-* ✅ Hook **PAM `open_session`** (fiable, idempotent)
+* ✅ Hook **PAM `open_session`**, exécuté en arrière-plan : ne ralentit pas la connexion
 * ⚙️ **Installateur / désinstalleur** (avec options)
 * 🧩 **`.env`** pour toute la configuration
 * 🧾 **Log CSV** + **logrotate**
 * 📅 **Rapport hebdomadaire** (systemd timer + e-mail optionnel)
-* 🌐 **GeoIP** configurable (ipapi/ipinfo/none)
+* 🌐 **GeoIP** configurable (auto/ipapi/ipinfo/none)
 * 💤 **Heures muettes** + anti-doublon
 * 🛡️ Politique **LAN** (label/mute/notify)
 
 ---
 
-## 🆕 Quoi de neuf (par rapport à l’ancien script v1.x)
+> Fork de [Samuel-Community/notify-ssh-login](https://github.com/Samuel-Community/notify-ssh-login). Voir [CHANGELOG.md](CHANGELOG.md) pour les différences.
 
-* Passage d’un script dans `/etc/profile.d` → à un **hook PAM** (pas de doublons, plus robuste)
-* **Filtrage strict** des transferts : SFTP / SCP / rsync **ignorés**
-* Installation simplifiée : `ssh-notify-install.sh` copie les binaires, ajoute le hook PAM, installe le timer et le logrotate, crée `.env`
-* **.env** centralise le webhook, les heures muettes, la politique LAN, etc.
-* **Rapport hebdo** via Discord et/ou e-mail (bientôt)
-* **Logs** en CSV + rotation automatique
+## 🛡️ Limites à connaître
+
+* Le mode par défaut (`NOTIFY_MODE="interactive"`) ne signale que les sessions **avec terminal**. Une commande sans terminal (`ssh -T hôte bash`), VS Code Remote, scp ou sftp ne déclenchent rien ; une session avec terminal qui dure une fraction de seconde, ou dont le terminal est demandé après `DETECT_SECS`, peut aussi passer. **Pour de la détection d'intrusion, utilisez `NOTIFY_MODE="all"`.**
+* Un attaquant devenu root peut désactiver l'outil : c'est une alerte, pas une protection.
+* Sauf avec `GEOIP_METHOD="none"`, les IP publiques sont envoyées à ipapi.co et/ou ipinfo.io.
 
 ---
 
@@ -32,14 +31,15 @@
 
 * [curl](https://curl.se)
 * [jq](https://stedolan.github.io/jq/)
-* (optionnel) [mailutils](https://mailutils.org/) pour l’e-mail hebdomadaire
+* bash ≥ 4.4, OpenSSH avec PAM
+* (optionnel) [mailutils](https://mailutils.org/) pour l’e-mail hebdomadaire (`--with-mail`)
 * (pour installer depuis Git) [git](https://git-scm.com)
 
 Sous Debian/Ubuntu :
 
 ```bash
 sudo apt update
-sudo apt install -y curl jq mailutils git
+sudo apt install -y curl jq git
 ```
 
 ---
@@ -49,7 +49,7 @@ sudo apt install -y curl jq mailutils git
 1. Cloner le projet :
 
 ```bash
-git clone https://github.com/T-TutoRapide/notify-ssh-login
+git clone https://github.com/spider1163/notify-ssh-login
 cd notify-ssh-login
 ```
 
@@ -59,19 +59,21 @@ cd notify-ssh-login
 # mode interactif (posera la question si WEBHOOK vide)
 sudo bash ./ssh-notify-install.sh
 
-# ou silencieux avec webhook fourni
-sudo bash ./ssh-notify-install.sh -y --webhook "https://discord.com/api/webhooks/ID/TOKEN"
+# ou silencieux, webhook lu dans un fichier (première ligne)
+sudo bash ./ssh-notify-install.sh -y --webhook-file ./webhook.txt
 ```
+
+`--webhook "URL"` reste accepté, mais expose le secret dans `ps` et l’historique du shell. Pour mettre à jour, relancez l’installateur : `.env` est conservé.
 
 Ce que fait l’installateur :
 
-* Copie `files/ssh-notify.sh` et `files/ssh-notify-report.sh` → `/usr/local/bin/`
+* Copie `files/ssh-notify.sh` et `files/ssh-notify-report.sh` → `/usr/local/bin/`, et la bibliothèque commune → `/usr/local/lib/ssh-notify/`
 * Ajoute le hook PAM dans `/etc/pam.d/sshd` :
 
   ```
-  session optional pam_exec.so seteuid /usr/local/bin/ssh-notify.sh
+  session optional pam_exec.so type=open_session quiet seteuid /usr/local/bin/ssh-notify.sh
   ```
-* Crée `/etc/ssh-notify/.env` depuis `.env.example`
+* Crée `/etc/ssh-notify/.env` depuis `.env.example` (mode 0600)
 * Installe `ssh-notify-weekly.service` + `ssh-notify-weekly.timer` (rapport chaque dimanche 06:00)
 * Installe `/etc/logrotate.d/ssh-notify`
 
@@ -82,10 +84,11 @@ Ce que fait l’installateur :
 Les clés importantes :
 
 ```ini
-WEBHOOK=""                  # URL Discord
-QUIET_HOURS="23-6"          # heures muettes (vide = désactivé)
+WEBHOOK=""                  # URL de webhook Discord (toute autre adresse est refusée)
+NOTIFY_MODE="interactive"   # interactive | all (toute session, scp/sftp compris)
+QUIET_HOURS=""              # heures muettes, ex. "23-6" (vide = désactivé)
 LOCAL_POLICY="label"        # label | mute | notify (comportement en LAN)
-GEOIP_METHOD="ipapi"        # ipapi | ipinfo | none
+GEOIP_METHOD="auto"         # auto | ipapi | ipinfo | none
 EXCLUDE_USERS="backup www-data"
 ONLY_ROOT=false
 
@@ -99,6 +102,8 @@ MAIL_FROM="ssh-notify@$(hostname -f)"
 MAIL_SUBJECT="[SSH-Notify] Rapport hebdomadaire"
 ```
 
+Le fichier est lu comme du texte : aucune commande n’y est exécutée (seul `$(hostname -f)` est remplacé dans `MAIL_FROM`).
+
 * **LOCAL\_POLICY**
 
   * `label` : notifie et indique “LAN (privé)”
@@ -111,18 +116,22 @@ MAIL_SUBJECT="[SSH-Notify] Rapport hebdomadaire"
 ## 🧪 Tests rapides
 
 ```bash
-# Simuler une connexion interactive (doit notifier)
-PAM_TYPE=open_session PAM_USER=$USER PAM_RHOST=8.8.8.8 SSH_TTY=/dev/pts/1 /usr/local/bin/ssh-notify.sh
+ssh -t localhost 'sleep 2'             # doit notifier
+scp /etc/hostname localhost:/tmp/      # ne doit pas notifier (mode interactive)
+```
 
-# Simuler un transfert (NE DOIT PAS notifier)
-PAM_TYPE=open_session PAM_USER=$USER PAM_RHOST=8.8.8.8 SSH_ORIGINAL_COMMAND='scp -t /tmp' /usr/local/bin/ssh-notify.sh
+Tests du projet :
+
+```bash
+bash tests/unit.sh                       # sans risque
+sudo E2E_DISPOSABLE=1 bash tests/e2e.sh  # MODIFIE LE SYSTÈME : machine jetable uniquement
 ```
 
 Vérifier les journaux :
 
 ```bash
-tail -n 50 /var/log/ssh-notify.log
-tail -n 50 /var/log/ssh-notify.debug.log
+sudo tail -n 50 /var/log/ssh-notify.log
+sudo tail -n 50 /var/log/ssh-notify.debug.log
 ```
 
 ---
@@ -132,7 +141,8 @@ tail -n 50 /var/log/ssh-notify.debug.log
 Un timer systemd lance `/usr/local/bin/ssh-notify-report.sh` chaque **dimanche 06:00** :
 
 * Résumé envoyé sur Discord (si `WEBHOOK` est défini)
-* Envoi e-mail si `MAIL_TO` est renseigné et `mailutils` installé
+* Envoyé même s’il n’y a eu aucune connexion ou si le journal est absent (« 0 connexion ») : si vous ne recevez rien, c’est une panne
+* Envoi e-mail si `MAIL_TO` est renseigné et un client mail installé (`--with-mail`)
 
 Gérer le timer :
 
@@ -168,7 +178,7 @@ sudo bash ./ssh-notify-install.sh --remove
 
 # variantes
 sudo bash ./ssh-notify-install.sh --remove --keep-log
-sudo bash ./ssh-notify-install.sh --remove --purge-packages   # (Debian/Ubuntu) supprime curl jq mailutils
+sudo bash ./ssh-notify-install.sh --remove --purge-packages   # supprime seulement les paquets ajoutés par l'installateur
 ```
 
 ---

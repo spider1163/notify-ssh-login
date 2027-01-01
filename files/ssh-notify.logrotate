@@ -1,5 +1,3 @@
-mkdir -p files
-tee files/ssh-notify.logrotate >/dev/null <<'EOF'
 /var/log/ssh-notify.log /var/log/ssh-notify.debug.log {
     weekly
     rotate 12
@@ -11,4 +9,3 @@ tee files/ssh-notify.logrotate >/dev/null <<'EOF'
     su root root
     create 0640 root root
 }
-EOF
